@@ -4,10 +4,13 @@ import os
 import re
 import shutil
 import smtplib
+import sys
 import threading
 import time
 import traceback
+import urllib.request
 import uuid
+import webbrowser
 import zipfile
 from datetime import datetime
 from email.mime.application import MIMEApplication
@@ -15,7 +18,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from flask import Flask, current_app, jsonify, render_template, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.exceptions import ClientDisconnected
 from werkzeug.utils import secure_filename
@@ -23,7 +26,8 @@ from werkzeug.utils import secure_filename
 app = Flask(__name__)
 CORS(app)
 
-SESSIONS_DIR = Path(__file__).resolve().parent / "sessions_data"
+BASE_DIR = Path(__file__).resolve().parent
+SESSIONS_DIR = BASE_DIR / "sessions_data"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
@@ -32,8 +36,15 @@ SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASS = os.getenv("SMTP_PASS", "")
 RECEIVER_EMAIL = os.getenv("RECEIVER_EMAIL", "")
 
-SESSION_TIMEOUT_SECONDS = 60
-FINISH_CHECK_INTERVAL_SECONDS = 30
+DEFAULT_SESSION_LINK = "https://www.github.com"
+DEFAULT_SESSION_LINK_NAME = "github"
+DEFAULT_SESSION_BG = "#0f172a"
+DEFAULT_PORT = 6789
+BG_SERVE_DIR = BASE_DIR / "imag"
+BG_SERVE_DIR.mkdir(parents=True, exist_ok=True)
+
+SESSION_TIMEOUT_SECONDS = 600
+FINISH_CHECK_INTERVAL_SECONDS = 600
 SESSION_ID_PATTERN = re.compile(r"^sess_[A-Za-z0-9_-]+$")
 finish_lock = threading.RLock()
 
@@ -51,11 +62,118 @@ def _parse_float(value):
         return None
 
 
+def _resolve_port(value):
+    try:
+        port = int(str(value).strip())
+        if 1 <= port <= 65535:
+            return port
+    except (ValueError, TypeError):
+        pass
+    return DEFAULT_PORT
+
+
 def _generate_filename(image_file):
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     unique = uuid.uuid4().hex[:8]
     safe_name = secure_filename(image_file.filename or "image") or "image"
     return f"{timestamp}_{unique}_{safe_name}"
+
+
+def _ask_optional(question, default=""):
+    try:
+        answer = input(question)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return default
+    cleaned = (answer or "").strip()
+    return cleaned if cleaned != "" else default
+
+
+def _resolve_bg_url(bg_value):
+    value = (bg_value or "").strip()
+    if not value:
+        return ""
+    if value.startswith(("http://", "https://")):
+        return value
+
+    bg_path = Path(value).expanduser()
+    if bg_path.is_file():
+        try:
+            resolved = bg_path.resolve()
+            bg_root = BG_SERVE_DIR.resolve()
+            try:
+                rel = resolved.relative_to(bg_root)
+                return f"/bg/{rel.as_posix()}"
+            except ValueError:
+                ext = resolved.suffix or ".jpg"
+                target_name = f"bg_{uuid.uuid4().hex[:10]}{secure_filename(resolved.stem) or 'img'}{ext}"
+                shutil.copy2(resolved, BG_SERVE_DIR / target_name)
+                return f"/bg/{target_name}"
+        except OSError:
+            return ""
+
+    cleaned_rel = value.lstrip("/")
+    if cleaned_rel.startswith("imag/"):
+        cleaned_rel = cleaned_rel[5:]
+    return f"/bg/{cleaned_rel}"
+
+
+def _get_session_config():
+    session_link = os.getenv("SESSION_LINK") or DEFAULT_SESSION_LINK
+    session_link_name = os.getenv("SESSION_LINK_NAME") or DEFAULT_SESSION_LINK_NAME
+    session_text = os.getenv("SESSION_TEXT") or ""
+    session_bg = os.getenv("SESSION_BG") or ""
+    port = _resolve_port(os.getenv("SESSION_PORT"))
+
+    env_overrides = any((
+        os.getenv("SESSION_LINK"),
+        os.getenv("SESSION_LINK_NAME"),
+        os.getenv("SESSION_TEXT"),
+        os.getenv("SESSION_BG"),
+        os.getenv("SESSION_PORT"),
+    ))
+
+    interactive = sys.stdin.isatty() and not env_overrides
+
+    if interactive:
+        print("\n=== إعدادات الجلسة قبل إنشاء رابط localhost (اضغط Enter لترك القيمة الافتراضية) ===")
+        session_link = _ask_optional(
+            f"1) رابط زر الرابط (افتراضي: {DEFAULT_SESSION_LINK}): ",
+            DEFAULT_SESSION_LINK,
+        )
+        session_link_name = _ask_optional(
+            f"2) اسم زر الرابط (افتراضي: {DEFAULT_SESSION_LINK_NAME}): ",
+            DEFAULT_SESSION_LINK_NAME,
+        )
+        session_text = _ask_optional(
+            "3) النص فوق زر submit (اتركه فارغاً ليبقى فارغاً): ",
+            "",
+        )
+        session_bg = _ask_optional(
+            "4) رابط أو مسار صورة خلفية الموقع (اتركه فارغاً للخلفية الزرقاء الافتراضية): ",
+            "",
+        )
+        session_port = _ask_optional(
+            f"5) رقم المنفذ / البورت (افتراضي: {DEFAULT_PORT}): ",
+            str(DEFAULT_PORT),
+        )
+        port = _resolve_port(session_port)
+        print("=============================================================================\n")
+
+    resolved_bg = _resolve_bg_url(session_bg)
+    app.config["SESSION_LINK"] = session_link
+    app.config["SESSION_LINK_NAME"] = session_link_name
+    app.config["SESSION_TEXT"] = session_text
+    app.config["SESSION_BG"] = resolved_bg
+    app.config["SESSION_PORT"] = port
+
+    return {
+        "session_link": session_link,
+        "session_link_name": session_link_name,
+        "session_text": session_text,
+        "session_bg": resolved_bg,
+        "port": port,
+    }
 
 
 def _load_logs(session_dir):
@@ -166,6 +284,16 @@ def _finalize_session(session_id):
         return logs
 
 
+@app.context_processor
+def inject_session_config():
+    return {
+        "session_link": current_app.config.get("SESSION_LINK", DEFAULT_SESSION_LINK),
+        "session_link_name": current_app.config.get("SESSION_LINK_NAME", DEFAULT_SESSION_LINK_NAME),
+        "session_text": current_app.config.get("SESSION_TEXT", ""),
+        "session_bg": current_app.config.get("SESSION_BG", ""),
+    }
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -174,6 +302,11 @@ def index():
 @app.route("/files/<path:filename>")
 def serve_session_file(filename):
     return send_from_directory(str(SESSIONS_DIR), filename)
+
+
+@app.route("/bg/<path:filename>")
+def serve_session_bg(filename):
+    return send_from_directory(str(BG_SERVE_DIR), filename)
 
 
 @app.route("/upload", methods=["POST"])
@@ -293,4 +426,23 @@ threading.Thread(target=_auto_finish_loop, daemon=True).start()
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    config = _get_session_config()
+    port = config["port"]
+
+    def _open_browser():
+        deadline = time.time() + 20
+        url = f"http://127.0.0.1:{port}/"
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+                    if response.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.5)
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    threading.Thread(target=_open_browser, daemon=True).start()
+    app.run(host="127.0.0.1", port=port, debug=True, use_reloader=False)
